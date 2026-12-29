@@ -17,11 +17,11 @@ class ServerDatabase():
     using this for future improvements in WAL , crash resistance.
     
     It contains
-1. A dictionary
-    Methods needed:
-1. delete
-2. get
-3. set 
+        1. A dictionary
+        Methods needed:
+            1. delete
+            2. get
+            3. set 
 
     """
     def __init__(self) -> None:
@@ -43,9 +43,9 @@ class ServerDatabase():
 class Connection():
     """
     It has
-1. Socket
-2. (IP, port) tuple
-3. Buffer
+        1. Socket
+        2. (IP, port) tuple
+        3. Buffer
     
     Default max buffer size set to 64kiB
 
@@ -124,10 +124,10 @@ class Connection():
 class KVServer():
     """
     It contains 
-1. server IP
-2. server port -- port to which client requests
-3. in-memory data storage object
-4. listening socket
+        1. server IP
+        2. server port -- port to which client requests
+        3. in-memory data storage object
+        4. listening socket
 
     For ease just assume one client one server to not have complex buffer management to this.
 
@@ -135,10 +135,10 @@ class KVServer():
         enter call for listen,bind, then exit is for close call
 
     serve() -- 
-1. accepts connection and composes it into Connection()
-2. calls read in that connection() then calls execute() of server class
-3. execute() gives message to be sent back to client and it is input to send() of Connection()
-4. Connection().close() it
+        1. accepts connection and composes it into Connection()
+        2. calls read in that connection() then calls execute() of server class
+        3. execute() gives message to be sent back to client and it is input to send() of Connection()
+        4. Connection().close() it
 
     execute() -- does execute to database according to demands and gives feedback on what exact string to sen back without '\n'
 

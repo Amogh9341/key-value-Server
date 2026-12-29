@@ -12,31 +12,31 @@ class KVError(Exception):
 class KVClient:
     """
     It contains
-1. server IP
-2. server port -- port of the server to connect to
-3. max_buffer_size -- upper limit on unread bytes in buffer before raising KVError
-4. buffer -- bytearray holding partial/leftover TCP bytes until a '\n' arrives
-5. sock -- active TCP socket, or None when disconnected
+        1. server IP
+        2. server port -- port of the server to connect to
+        3. max_buffer_size -- upper limit on unread bytes in buffer before raising KVError
+        4. buffer -- bytearray holding partial/leftover TCP bytes until a '\n' arrives
+        5. sock -- active TCP socket, or None when disconnected
 
     Caller owns the connection lifecycle (persistent connection) -- __init__ only stores state and does not connect.
     KVError is raised for connection issues, buffer overflow, server ERR replies, or unexpected responses.
 
     connect(), disconnect() --
-1. connect() opens a TCP socket to (ip, port), saves it to sock, and clears buffer (no-op if already connected)
-2. disconnect() closes sock, resets it to None, and clears buffer
+        1. connect() opens a TCP socket to (ip, port), saves it to sock, and clears buffer (no-op if already connected)
+        2. disconnect() closes sock, resets it to None, and clears buffer
 
     __enter__(), __exit__() -- enter, exit control the client socket lifecycle -- i.e. enter calls connect() and returns self, exit calls disconnect()
 
     read() --
-1. checks buffer first for '\n' -- if found, slices one line, removes it from buffer, and returns decoded UTF-8 string
-2. if buffer reaches max_buffer_size, clears buffer and raises KVError
-3. calls recv(4096) to append more bytes to buffer; if server closed (b""), disconnects and raises KVError
+        1. checks buffer first for '\n' -- if found, slices one line, removes it from buffer, and returns decoded UTF-8 string
+        2. if buffer reaches max_buffer_size, clears buffer and raises KVError
+        3. calls recv(4096) to append more bytes to buffer; if server closed (b""), disconnects and raises KVError
 
     _send() -- checks sock is connected, sends full UTF-8 command via sendall(), calls read(), and returns the reply
 
     set(), get(), delete() --
-1. format the protocol command (SET / GET / DEL) and pass it to _send()
-2. parse the server reply into Python return values (None, str | None, bool) or raise KVError on ERR / unexpected reply
+        1. format the protocol command (SET / GET / DEL) and pass it to _send()
+        2. parse the server reply into Python return values (None, str | None, bool) or raise KVError on ERR / unexpected reply
         
     """
 
