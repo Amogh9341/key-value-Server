@@ -1,4 +1,5 @@
 from socket import *
+import selectors
 
 MAX_KEY_BYTES = 1024
 MAX_VALUE_BYTES = 32768
@@ -42,23 +43,18 @@ class ServerDatabase():
 
 class Connection():
     """
+    State of one client, from accept() until the server closes it.
+
     It has
-        1. Socket
+        1. Non-blocking socket
         2. (IP, port) tuple
-        3. Buffer
-    
-    Default max buffer size set to 64kiB
+        3. Input buffer  -- holds a partial line between calls
+        4. Output buffer -- holds replies not yet written
 
-    __exit()__ -- close the connection
-    __enter()__ -- return self
-
-    read() -- read buffer and infer message, return message
-           -- gets strings like "SET <key> <value>" and returns those
-
-    send() -- send message to client
-
-    close() -- closes the connection, and gives feeback to server whether closed or not
-    
+    read()  -- one recv(), returns the complete lines ([] none, None closed)
+    send()  -- queues a reply and writes what it can, never waits
+    flush() -- writes pending output, never waits
+    close() -- closes the socket, returns False if already closed
     """
 
     def __init__(
@@ -70,7 +66,8 @@ class Connection():
         self.sock: socket | None = sock
         self.addr = addr
         self.max_buffer_size = max_buffer_size
-        self.buffer = bytearray()
+        self.in_buffer = bytearray()
+        self.out_buffer = bytearray()
 
     def __enter__(self) -> "Connection":
         return self
@@ -78,36 +75,51 @@ class Connection():
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def read(self) -> str | None:
-        """Read one newline-terminated UTF-8 command, or return None on disconnect."""
+    def read(self) -> list[bytes] | None:
+        """
+        Receive once and return the complete lines now available.
+
+        Call only when the socket has been reported readable.
+
+        Returns:
+            list[bytes] -- complete lines in order, without '\\n' or '\\r'.
+            []          -- no complete line yet.
+            None        -- client disconnected. A partial line is dropped.
+
+        Guarantees:
+        - Calls recv() at most once and never waits for more data.
+        - A partial line stays buffered for the next call.
+
+        Raises:
+            MessageTooLargeError -- a line reached max_buffer_size.
+            OSError              -- the socket failed.
+        """
         if self.sock is None:
             return None
 
-        while True:
-            idx = self.buffer.find(b"\n")
-            if idx != -1:
-                if idx >= self.max_buffer_size:
-                    self.buffer.clear()
-                    raise MessageTooLargeError("-ERR message too large")
-                line = bytes(self.buffer[:idx]).rstrip(b"\r")
-                del self.buffer[: idx + 1]
-                return line.decode("utf-8")
-
-            if len(self.buffer) >= self.max_buffer_size:
-                self.buffer.clear()
-                raise MessageTooLargeError("-ERR message too large")
-
+        try:
             chunk = self.sock.recv(4096)
-            if chunk == b"":
-                return None
+        except BlockingIOError:
+            return []
+        if not chunk:
+            return None
+        self.in_buffer.extend(chunk)
 
-            self.buffer.extend(chunk)
+        *lines, rest = self.in_buffer.split(b"\n")
+        if any(len(line) >= self.max_buffer_size for line in (*lines, rest)):
+            self.in_buffer.clear()
+            raise MessageTooLargeError("-ERR message too large")
+        self.in_buffer = rest
+        return [bytes(line).rstrip(b"\r") for line in lines]
 
     def send(self, message: str) -> None:
-        """Append '\\r\\n' and send a UTF-8 reply to the client."""
+        """Queue one reply and write what the socket accepts now. Never waits."""
         if self.sock is None:
             raise OSError("Connection is closed")
-        self.sock.sendall((message + "\r\n").encode("utf-8"))
+        self.out_buffer.extend((message + "\r\n").encode("utf-8"))
+        self.flush()
+        if len(self.out_buffer) > 32 * 1024 * 1024:
+            raise OSError("client is not reading its replies")
 
     def close(self) -> bool:
         """Close the client socket. Returns True if it was open and closed, False otherwise."""
@@ -117,33 +129,35 @@ class Connection():
             self.sock.close()
         finally:
             self.sock = None
-            self.buffer.clear()
+            self.in_buffer.clear()
+            self.out_buffer.clear()
         return True
+
+    def flush(self) -> None:
+        """Write pending output without waiting."""
+        if self.sock is None or not self.out_buffer:
+            return
+        try:
+            sent = self.sock.send(self.out_buffer)
+        except BlockingIOError:
+            return
+        del self.out_buffer[:sent]
 
 
 class KVServer():
     """
-    It contains 
-        1. server IP
-        2. server port -- port to which client requests
-        3. in-memory data storage object
-        4. listening socket
+    Serves many clients on one thread.
 
-    For ease just assume one client one server to not have complex buffer management to this.
+    It has
+        1. server IP and port
+        2. in-memory database
+        3. listening socket
 
-    _enter__(), __exit()__ -- enter, exit control listening socket only
-        enter call for listen,bind, then exit is for close call
-
-    serve() -- 
-        1. accepts connection and composes it into Connection()
-        2. calls read in that connection() then calls execute() of server class
-        3. execute() gives message to be sent back to client and it is input to send() of Connection()
-        4. Connection().close() it
-
-    execute() -- does execute to database according to demands and gives feedback on what exact string to sen back without '\n'
-
-    close() -- ends server
-   
+    __enter__(), __exit__() -- open and close the listening socket
+    serve()          -- event loop: accepts, reads, flushes, closes clients
+    _handle_client() -- one turn for one client; returns whether to keep it
+    execute()        -- one command in, one reply out
+    close()          -- closes the listening socket
     """
     def __init__(
         self,
@@ -160,7 +174,7 @@ class KVServer():
         sock = socket(AF_INET, SOCK_STREAM)
         sock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
         sock.bind((self.ip, self.port))
-        sock.listen(1)
+        sock.listen(128)
         self.sock = sock
         return self
 
@@ -168,38 +182,101 @@ class KVServer():
         self.close()
 
     def serve(self) -> None:
-        """Accept clients one at a time and process commands until interrupted."""
+        """
+        Run the event loop for all clients until interrupted.
+
+        Guarantees:
+            - Blocks only while waiting for a socket to become ready.
+            - Client sockets are non-blocking.
+            - Watches a client for writability only while output is pending.
+            - Owns every Connection and closes it on disconnect or error.
+            - One client's socket error does not stop the loop.
+            - On exit, closes all client connections.
+
+        Raises:
+            RuntimeError -- the server is not listening.
+        """
         if self.sock is None:
             raise RuntimeError("Server socket is not listening. Use 'with KVServer(...) as server:'.")
 
-        try:
-            while True:
-                conn, addr = self.sock.accept()
-                with Connection(conn, addr) as client:
-                    self._handle_client(client)
-        except KeyboardInterrupt:
-            pass
+        self.sock.setblocking(False)
+        with selectors.DefaultSelector() as selector:
+            # data=None marks the listening socket
+            selector.register(self.sock, selectors.EVENT_READ, None)
+            try:
+                while True:
+                    for key, events in selector.select():
+                        if key.data is None:
+                            try:
+                                sock, addr = self.sock.accept()
+                            except OSError:
+                                continue
+                            sock.setblocking(False)
+                            selector.register(sock, selectors.EVENT_READ, Connection(sock, addr))
+                            continue
 
-    def _handle_client(self, client: Connection) -> None:
-        """Read and execute commands for one client until it disconnects or errors."""
+                        client = key.data
+                        keep = True
+                        if events & selectors.EVENT_WRITE:
+                            try:
+                                client.flush()
+                            except OSError:
+                                keep = False
+                        if keep and events & selectors.EVENT_READ:
+                            keep = self._handle_client(client)
+
+                        if not keep:
+                            selector.unregister(client.sock)
+                            client.close()
+                            continue
+
+                        wanted = selectors.EVENT_READ
+                        if client.out_buffer:
+                            wanted |= selectors.EVENT_WRITE
+                        if wanted != key.events:
+                            selector.modify(client.sock, wanted, client)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                for key in list(selector.get_map().values()):
+                    if key.data is not None:
+                        key.data.close()
+
+    def _handle_client(self, client: Connection) -> bool:
+        """
+            Give one readable client one turn: read once, run each line, reply.
+
+            Returns:
+                True  -- keep the connection.
+                False -- the caller must close it (disconnect, oversized
+                        message or socket error).
+
+            Guarantees:
+                - Never waits for the client.
+                - Commands run and replies are queued in arrival order.
+                - Invalid UTF-8 affects only its own line.
+                - Socket errors do not reach the caller.
+        """
         try:
-            while True:
+            lines = client.read()
+            if lines is None:
+                return False
+            for line in lines:
                 try:
-                    msg = client.read()
+                    command = line.decode("utf-8")
                 except UnicodeDecodeError:
                     client.send("-ERR invalid utf-8")
                     continue
-                except MessageTooLargeError:
-                    client.send("-ERR message too large")
-                    return
-
-                if msg is None:
-                    return
-
-                reply = self.execute(msg)
-                client.send(reply)
+                client.send(self.execute(command))
+        except MessageTooLargeError:
+            try:
+                client.send("-ERR message too large")
+            except OSError:
+                pass
+            return False
         except OSError:
-            return
+            return False
+        return True
 
     def execute(self, command: str) -> str:
         """Execute a single command against ServerDatabase and return the reply without '\n'."""
@@ -228,7 +305,7 @@ class KVServer():
             if len(key.encode("utf-8")) > MAX_KEY_BYTES:
                 return "-ERR key too large"
             val = self.db.get(key)
-            return f"+{val}" if val is not None else "-NOTFOUND no such key"
+            return f"+{val}" if val is not None else "-NOTFOUND no key"
 
         if cmd == "DEL":
             if len(parts) != 2:
