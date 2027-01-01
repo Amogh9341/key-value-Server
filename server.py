@@ -6,7 +6,7 @@ MAX_VALUE_BYTES = 32768
 
 
 class MessageTooLargeError(Exception):
-    """Raised when a client sends more than max_buffer_size bytes without a newline."""
+    """Raised when a client sends more than max_in_buffer_size bytes without a newline."""
     pass
 
 
@@ -61,11 +61,13 @@ class Connection():
         self,
         sock: socket,
         addr: tuple[str, int],
-        max_buffer_size: int = 65536,
+        max_in_buffer_size: int = 65536,
+        max_out_buffer_size : int = 32*1024*1024,
     ) -> None:
         self.sock: socket | None = sock
         self.addr = addr
-        self.max_buffer_size = max_buffer_size
+        self.max_in_buffer_size = max_in_buffer_size
+        self.max_out_buffer_size = max_out_buffer_size
         self.in_buffer = bytearray()
         self.out_buffer = bytearray()
 
@@ -91,7 +93,7 @@ class Connection():
         - A partial line stays buffered for the next call.
 
         Raises:
-            MessageTooLargeError -- a line reached max_buffer_size.
+            MessageTooLargeError -- a line reached max_in_buffer_size.
             OSError              -- the socket failed.
         """
         if self.sock is None:
@@ -106,7 +108,7 @@ class Connection():
         self.in_buffer.extend(chunk)
 
         *lines, rest = self.in_buffer.split(b"\n")
-        if any(len(line) >= self.max_buffer_size for line in (*lines, rest)):
+        if any(len(line) >= self.max_in_buffer_size for line in (*lines, rest)):
             self.in_buffer.clear()
             raise MessageTooLargeError("-ERR message too large")
         self.in_buffer = rest
@@ -118,7 +120,7 @@ class Connection():
             raise OSError("Connection is closed")
         self.out_buffer.extend((message + "\r\n").encode("utf-8"))
         self.flush()
-        if len(self.out_buffer) > 32 * 1024 * 1024:
+        if len(self.out_buffer) > self.max_out_buffer_size:
             raise OSError("client is not reading its replies")
 
     def close(self) -> bool:
@@ -207,40 +209,45 @@ class KVServer():
                 while True:
                     for key, events in selector.select():
                         if key.data is None:
-                            try:
-                                sock, addr = self.sock.accept()
-                            except OSError:
-                                continue
-                            sock.setblocking(False)
-                            selector.register(sock, selectors.EVENT_READ, Connection(sock, addr))
-                            continue
-
-                        client = key.data
-                        keep = True
-                        if events & selectors.EVENT_WRITE:
-                            try:
-                                client.flush()
-                            except OSError:
-                                keep = False
-                        if keep and events & selectors.EVENT_READ:
-                            keep = self._handle_client(client)
-
-                        if not keep:
-                            selector.unregister(client.sock)
-                            client.close()
-                            continue
-
-                        wanted = selectors.EVENT_READ
-                        if client.out_buffer:
-                            wanted |= selectors.EVENT_WRITE
-                        if wanted != key.events:
-                            selector.modify(client.sock, wanted, client)
+                            self._accept(selector)
+                        else:
+                            self._service(selector, key.data, events)
             except KeyboardInterrupt:
                 pass
             finally:
                 for key in list(selector.get_map().values()):
                     if key.data is not None:
                         key.data.close()
+
+    def _accept(self, selector: selectors.BaseSelector) -> None:
+        """Accept one new client and start watching it."""
+        try:
+            sock, addr = self.sock.accept()
+        except OSError:
+            return
+        sock.setblocking(False)
+        selector.register(sock, selectors.EVENT_READ, Connection(sock, addr))
+
+    def _service(self, selector: selectors.BaseSelector, client: Connection, events: int) -> None:
+        """Handle one ready client, then close it or update what to watch."""
+        keep = True
+        if events & selectors.EVENT_WRITE:
+            try:
+                client.flush()
+            except OSError:
+                keep = False
+        if keep and events & selectors.EVENT_READ:
+            keep = self._handle_client(client)
+
+        if not keep:
+            selector.unregister(client.sock)
+            client.close()
+            return
+
+        wanted = selectors.EVENT_READ
+        if client.out_buffer:
+            wanted |= selectors.EVENT_WRITE
+        selector.modify(client.sock, wanted, client)
 
     def _handle_client(self, client: Connection) -> bool:
         """
