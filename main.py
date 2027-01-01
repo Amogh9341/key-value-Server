@@ -1,6 +1,7 @@
 import socket
 import threading
 import time
+import os
 
 from client import KVClient, KVError
 from server import KVServer
@@ -153,21 +154,27 @@ def run_multi_client_tests(host: str, port: int) -> None:
         assert recv_lines(other, 1) == [b"+done"]
     print("PASS: Oversized message")
 
-    # 12. Slow reader disconnects while server has megabytes queued to send
+    ## 12. Slow reader disconnects while server has megabytes queued to send
     with connect(host, port) as other:
+        other.sendall(b"GET half\n")  # make sure `other` has been accepted
+        assert recv_lines(other, 1) == [b"+done"]
+        time.sleep(0.1)  # let earlier connections finish closing
+        before = len(os.listdir("/proc/self/fd"))
+
         slow = connect(host, port)
         try:
-            slow.sendall(b"GET big\n" * 500)  # triggers EVENT_WRITE buffering
+            slow.sendall(b"GET big\n" * 500)  # queues output on the server
             time.sleep(0.1)
         finally:
-            slow.close()  # abrupt close while output buffer is still full
+            slow.close()  # abrupt close while output is still queued
 
-        time.sleep(0.1)  # let server hit BrokenPipeError / ConnectionResetError
+        time.sleep(0.1)  # let the server notice
         other.sendall(b"GET half\n")
         assert recv_lines(other, 1) == [b"+done"]
-    print("PASS: Slow reader disconnect cleans up without crashing server")
-
-    print("\nAll Stage 2 tests passed!")
+        time.sleep(0.1)
+        after = len(os.listdir("/proc/self/fd"))
+        assert after == before, f"descriptor leak: {before} -> {after}"
+    print("PASS: Slow reader disconnect is cleaned up")
 
 
 def main() -> None:
